@@ -5,6 +5,7 @@ description = "Phase-by-phase learning project for an agentic weekend-trip plann
 requires-python = ">=3.12"
 dependencies = [
     "httpx>=0.28,<0.29",
+    "langgraph>=1.0,<2.0",
     "pydantic>=2.0,<3.0",
 ]
 

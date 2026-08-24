@@ -133,4 +133,51 @@ same HTTP call.  The selection policy is deliberately replaceable: it is fixed
 for reproducible Phase 2 tests and can later become an LLM decision, while
 constraint enforcement remains Python.”
 
+## Phase 3 — the same loop as a LangGraph state machine
+
+### What changed
+
+The application now also has `LangGraphTripAgent`.  It returns the same public
+`TripPlanResult` as the Phase 2 agent, and it deliberately reuses the same
+destination list, concurrent tool calls, cost estimator, and constraint
+function.  The behaviour did not become smarter; its control flow became
+explicit.
+
+```text
+START → initialize → choose_destination → gather_data → check_constraints
+                                                       |
+                         +-----------------------------+-------------------+
+                         | accepted                     | rejected
+                         v                              v
+                   recommend → END        more destinations? → choose_destination
+                                                   |
+                                                   no
+                                                   v
+                                              no_match → END
+```
+
+`TripState` is the data shared by all nodes.  It holds the request, controlled
+destinations, destinations already tried, current weather/transport results,
+all candidates, and final status.  Each node returns only updates to this
+state.  The conditional edge after `check_constraints` decides whether to
+recommend, loop, or finish without a match.
+
+### What LangGraph adds
+
+The Phase 2 local variables and `for` loop already worked.  LangGraph makes
+their state-machine shape named, inspectable, and extendable.  This will let
+later phases add a step limit, safe execution events, checkpoints,
+human-in-the-loop interruption, and observability at node boundaries.  It does
+not replace deterministic Python or make an LLM call by itself.
+
+### Interview explanation
+
+“I first implemented the loop with normal Python to prove the behaviour.  I
+then moved the same data into a typed LangGraph state and split the flow into
+small nodes.  A conditional edge routes a rejected candidate back to
+`choose_destination`, making the planning loop explicit.  LangGraph is an
+orchestrator: the APIs and hard-constraint logic remain ordinary asynchronous
+Python, while the graph gives me observable state transitions and a clean path
+to persistence and human approval.”
+
 Never refactor working educational code into something more abstract unless you first explain why the refactor improves understanding.
