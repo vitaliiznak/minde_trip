@@ -6,6 +6,7 @@ import pytest
 
 from app.agent.graph import LangGraphTripAgent
 from app.agent.planner import (
+    DEFAULT_OPENAI_MODEL,
     DESTINATION_CHOICE_SYSTEM,
     OpenAIPlanner,
     ScriptedPlanner,
@@ -215,21 +216,27 @@ async def test_no_match_does_not_write_a_recommendation() -> None:
 
 
 class FakeParsedCompletion:
-    def __init__(self, parsed: PlannerDecision | TripRecommendation) -> None:
+    def __init__(
+        self,
+        parsed: PlannerDecision | TripRecommendation,
+        usage: object | None = None,
+    ) -> None:
         self.choices = [SimpleNamespace(message=SimpleNamespace(parsed=parsed))]
+        self.usage = usage
 
 
 class FakeOpenAIClient:
     def __init__(self, parsed: PlannerDecision | TripRecommendation) -> None:
         self.parsed = parsed
         self.kwargs: dict | None = None
+        self.usage: object | None = None
         self.beta = SimpleNamespace(
             chat=SimpleNamespace(completions=SimpleNamespace(parse=self.parse))
         )
 
     async def parse(self, **kwargs):
         self.kwargs = kwargs
-        return FakeParsedCompletion(self.parsed)
+        return FakeParsedCompletion(self.parsed, usage=self.usage)
 
 
 @pytest.mark.asyncio
@@ -276,3 +283,43 @@ async def test_openai_planner_recommendation_uses_recommendation_schema() -> Non
     assert result == recommendation
     assert client.kwargs is not None
     assert client.kwargs["response_format"] is TripRecommendation
+
+
+@pytest.mark.asyncio
+async def test_openai_planner_keeps_only_numeric_usage_for_observability() -> None:
+    decision = PlannerDecision(
+        action="investigate",
+        destination="Lucerne",
+        reason="Close to Zurich.",
+        confidence=0.82,
+    )
+    client = FakeOpenAIClient(decision)
+    client.usage = SimpleNamespace(prompt_tokens=12, completion_tokens=7, total_tokens=19)
+    planner = OpenAIPlanner(client=client)
+
+    await planner.choose_destination(
+        request=_example_request(),
+        remaining=["Lucerne"],
+        destinations_tried=[],
+        candidates=[],
+    )
+
+    assert planner.last_usage_details == {"input": 12, "output": 7, "total": 19}
+
+
+def test_openai_planner_uses_env_model_or_cheap_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = FakeOpenAIClient(
+        PlannerDecision(
+            action="investigate",
+            destination="Lucerne",
+            reason="Next city.",
+            confidence=1.0,
+        )
+    )
+    monkeypatch.delenv("OPENAI_MODEL", raising=False)
+    assert OpenAIPlanner(client=client).model_name == DEFAULT_OPENAI_MODEL
+
+    monkeypatch.setenv("OPENAI_MODEL", "gpt-5-nano")
+    assert OpenAIPlanner(client=client).model_name == "gpt-5-nano"

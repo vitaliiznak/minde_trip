@@ -2,12 +2,12 @@
 
 The Lucerne → Lugano loop uses fake weather/transport so the constraint failure
 is stable.  Destination choice and the final recommendation use OpenAI when
-OPENAI_API_KEY is set.  Without a key, a ScriptedPlanner returns the same
-PlannerDecision objects the live model is asked to produce.
+OPENAI_API_KEY is set in backend/.env.  Without a key, a ScriptedPlanner
+returns the same PlannerDecision objects the live model is asked to produce.
 
 Run from backend/:
     uv run python scripts/demo_phase_3_5.py
-    OPENAI_API_KEY=... uv run python scripts/demo_phase_3_5.py --live
+    uv run python scripts/demo_phase_3_5.py --live
 """
 
 from __future__ import annotations
@@ -79,7 +79,11 @@ class PrintingPlanner:
         )
         print(f"\n=== LLM #{self.choice_calls}: choose_destination ===")
         print("node: choose_destination")
-        print("model: gpt-4o-mini" if isinstance(self.inner, OpenAIPlanner) else "planner: scripted/sequential")
+        print(
+            f"model: {self.inner.model_name}"
+            if isinstance(self.inner, OpenAIPlanner)
+            else "planner: scripted/sequential"
+        )
         print("structured schema: PlannerDecision")
         print("messages sent:")
         print(json.dumps(messages, indent=2))
@@ -94,7 +98,11 @@ class PrintingPlanner:
         messages = build_recommendation_messages(request, candidate)
         print("\n=== LLM final: recommend ===")
         print("node: recommend")
-        print("model: gpt-4o-mini" if isinstance(self.inner, OpenAIPlanner) else "planner: scripted/sequential")
+        print(
+            f"model: {self.inner.model_name}"
+            if isinstance(self.inner, OpenAIPlanner)
+            else "planner: scripted/sequential"
+        )
         print("structured schema: TripRecommendation")
         print("messages sent:")
         print(json.dumps(messages, indent=2))
@@ -129,7 +137,7 @@ async def main(live: bool) -> None:
         if not os.environ.get("OPENAI_API_KEY"):
             raise SystemExit("OPENAI_API_KEY is required for --live")
         inner: SequentialPlanner | ScriptedPlanner | OpenAIPlanner = OpenAIPlanner()
-        print("\nUsing OpenAIPlanner against gpt-4o-mini.")
+        print(f"\nUsing OpenAIPlanner against {inner.model_name}.")
     else:
         inner = ScriptedPlanner(
             ["Lucerne", "Lugano"],

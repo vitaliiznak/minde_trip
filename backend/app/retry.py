@@ -6,7 +6,9 @@ is not transient and must follow its ordinary error or agent-loop path.
 """
 
 import asyncio
+import inspect
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import TypeVar
 
 import httpx
@@ -18,6 +20,18 @@ REQUEST_TIMEOUT_SECONDS = 15.0
 
 T = TypeVar("T")
 Sleep = Callable[[float], Awaitable[None]]
+
+
+@dataclass(frozen=True)
+class RetryAttempt:
+    """One scheduled extra attempt after a retryable technical failure."""
+
+    retry_number: int
+    delay_seconds: float
+    error: Exception
+
+
+RetryHook = Callable[[RetryAttempt], Awaitable[None] | None]
 
 
 def is_retryable_error(error: Exception) -> bool:
@@ -43,6 +57,7 @@ async def retry_async(
     *,
     timeout_seconds: float = REQUEST_TIMEOUT_SECONDS,
     sleep: Sleep = asyncio.sleep,
+    on_retry: RetryHook | None = None,
 ) -> T:
     """Run an async operation with a timeout and 0.5/1/2-second backoff.
 
@@ -61,4 +76,14 @@ async def retry_async(
 
             delay_seconds = BACKOFF_DELAYS_SECONDS[retries_used]
             retries_used += 1
+            if on_retry is not None:
+                hook_result = on_retry(
+                    RetryAttempt(
+                        retry_number=retries_used,
+                        delay_seconds=delay_seconds,
+                        error=error,
+                    )
+                )
+                if inspect.isawaitable(hook_result):
+                    await hook_result
             await sleep(delay_seconds)

@@ -321,4 +321,258 @@ marks that candidate separately from hard-constraint acceptance and loops to a
 new destination.  I keep the interrupt node side-effect free before the pause
 because LangGraph re-executes it on resume.”
 
+## Phase 6 — safe execution traces and Langfuse observability
+
+### What we built
+
+Every `LangGraphTripAgent` now receives a `TripObserver`.  Its default is the
+credential-free `InMemoryTripObserver`, which keeps typed `ExecutionEvent`
+objects for tests and demos.  If both `LANGFUSE_PUBLIC_KEY` and
+`LANGFUSE_SECRET_KEY` are set, `create_trip_observer()` instead creates a
+`LangfuseTripObserver` around the process-wide `get_client()` singleton.
+SDK details live in `app/observability/langfuse.py`.  The observer keeps the
+same local trace and mirrors its safe operations and events to Langfuse.
+
+The thread ID produces one deterministic Langfuse trace ID and is also the
+Langfuse `session_id`.  Nested spans use `start_as_current_observation` so
+OpenTelemetry, not a hand-rolled parent id, owns the tree.  A paused start and
+later `Command(resume=...)` are separate Python invocations, but their agent,
+node, tool, and human-review records all belong to that one trace and session.
+A Langfuse failure is deliberately ignored by the observer: observing a trip
+must never change the trip decision.
+
+```text
+trip-search / phase-6-demo (one trace ID)
+|
+├─ agent: trip-search
+|  ├─ span: initialize
+|  ├─ span: choose_destination
+|  ├─ span: gather_data
+|  |  ├─ tool: weather_api
+|  |  └─ tool: transport_api
+|  ├─ span: check_constraints
+|  └─ span: human_review → interrupt
+|
+├─ agent: trip-search-resume (same trace ID)
+|  └─ ... choose another destination ...
+|
+└─ agent: trip-search-resume (same trace ID)
+   └─ complete
+```
+
+`operation(...)` measures a node, tool, agent, or real LLM generation.  A
+finished operation emits matching `*_started` and `*_completed` events with
+latency.  A paused `human_review` emits its start and an `interrupt` event;
+it deliberately has no false completion while LangGraph is waiting.  The graph
+also emits discrete decision events: destination selected, retry, each
+constraint result, candidate accepted/rejected, interrupt, human response,
+error, and final completion.  This gives a frontend or a debugging session a
+safe activity timeline without making it part of `TripState`.
+
+Weather and transport are separate `tool` observations even though
+`asyncio.gather` starts them together.  The retry callback records only the
+retry number, delay, and exception class—not the raw exception message or HTTP
+request.  Tool results are Pydantic data converted to JSON, never raw HTTP
+objects.
+
+When the `OpenAIPlanner` is used, the graph records the actual safe prompt
+messages, structured output, configured model, and provider-reported
+input/output/total token counts as a `generation`.  Langfuse can estimate cost
+from that model and usage.  `SequentialPlanner` and `ScriptedPlanner` are not
+LLMs, so they correctly produce no generation observation.
+
+`sanitize_for_observability()` recursively redacts API-key, authorization,
+secret, password, credential, and access-token fields before any event is
+stored or forwarded.  It intentionally preserves fields such as `token_usage`.
+The observer only accepts application models and small dictionaries; unknown
+objects become a type name rather than a potentially sensitive string.
+
+`uv run python scripts/demo_phase_6.py` is the offline, scripted walkthrough.
+`uv run python scripts/demo_phase_6.py --live` switches only the planner to
+`OpenAIPlanner`; it requires `OPENAI_API_KEY` and creates real `generation`
+observations.  Adding the three Langfuse environment values mirrors that same
+full pause/resume run to the dashboard.
+
+### Trace, span, generation, and event
+
+- A **trace** is the complete trip workflow for one `thread_id`, including
+  pauses and resumes.
+- A **span** is one timed non-LLM operation inside it, such as
+  `check_constraints` or `gather_data`.
+- A **tool observation** is one timed external action, such as `weather_api`.
+- A **generation** is one real model invocation, including its model, safe
+  input/output, token usage, and cost information.
+- An **event** is a point-in-time fact: `constraint_failed`, `retry`, or
+  `human_response`.
+
+### Interview explanation
+
+“I made observability a typed application concern rather than scattered print
+statements.  The graph emits a safe local event trace at each meaningful
+boundary, and the same data is optionally forwarded to Langfuse.  One thread
+maps to one trace even when human approval pauses and resumes the workflow.
+Spans measure nodes and tools; generations exist only for real LLM calls and
+include model and token usage.  I redact credentials before storage and ensure
+an observability outage cannot affect deterministic constraints, graph routing,
+or the user’s trip result.”
+
+## Phase 7 — React activity view and a minimal HTTP bridge
+
+### What we built
+
+The frontend is one React/Vite page in `frontend/`.  It contains the six
+deliberately small components from the project spec:
+
+- `TripForm` validates ordinary browser input and starts a run.
+- `AgentTimeline` is the main view: it translates safe `ExecutionEvent` types
+  into an understandable sequence of tool calls, retries, constraints, loops,
+  and human decisions.
+- `CandidateList` preserves the investigated-city history.
+- `RecommendationCard` shows only a candidate Python accepted.
+- `HumanApproval` exposes the two graph inputs: accept or find another.
+- `StateInspector` shows a collapsible, safe subset of graph state for learning.
+
+The original graph needs an HTTP boundary before a browser can use it, so this
+phase also adds a small FastAPI service.  It owns one `LangGraphTripAgent`, one
+checkpointer, and one observer per browser thread in process memory.  It uses a
+shared `httpx.AsyncClient` for the real weather and transport adapters.
+
+```text
+React form
+   |
+POST /trips
+   |
+server creates thread + background graph task
+   |
+GET /trips/{thread_id}          GET /trips/{thread_id}/events
+        (poll safe state)             (poll safe timeline)
+   |
+awaiting_approval
+   |
+POST /trips/{thread_id}/accept  or  /reject
+   |
+same agent + same checkpointed thread resumes
+```
+
+Polling is intentionally used instead of Server-Sent Events for this learning
+project.  The API starts each graph task in the background, immediately returns
+`status="planning"`, and the browser polls every 900 ms until the task pauses
+or finishes.  That makes the activity timeline update during real API calls
+without adding streaming infrastructure.
+
+The endpoints are:
+
+- `POST /trips` — begin a background run.
+- `GET /trips/{thread_id}` — obtain a safe UI state snapshot.
+- `GET /trips/{thread_id}/events` — obtain the safe event timeline.
+- `POST /trips/{thread_id}/accept` — resume with `accept`.
+- `POST /trips/{thread_id}/reject` — resume with `find_another`.
+- `GET /health` — local health check.
+
+The service is intentionally not durable: process restart loses its threads,
+checkpoints, and event history.  That matches the project's Phase 5
+`InMemorySaver` scope.  A database is not needed to learn the frontend/graph
+relationship.
+
+### Interview explanation
+
+“The frontend is a small window into the graph, not a second decision-maker.
+It submits a typed request, renders safe events and snapshots from the server,
+and sends exactly two possible human-resume commands.  The FastAPI layer keeps
+the agent, checkpointer, and observer together under a thread ID, so polling,
+approval, and candidate history all refer to the same workflow.  I chose
+polling over SSE to keep the project small while still showing graph progress
+live.  The browser never receives API keys, raw provider objects, or internal
+checkpoint data.”
+
+## Phase 8 — deterministic agent evaluation and planner comparison
+
+### What we built
+
+`app/evals/` contains ten typed `EvalCase` records.  Each one fixes a
+`TripRequest`, controlled destinations, weather results, transport results, and
+the destination that should be selected (or `None` for a correct no-match).
+`MockWeatherProvider` and `MockTransportProvider` turn those fixtures into the
+same typed models the graph normally receives.  They never call Open-Meteo,
+Swiss Transport, OpenAI, or Langfuse.
+
+```text
+EvalCase
+  ├─ TripRequest
+  ├─ MockWeatherProvider
+  ├─ MockTransportProvider
+  └─ expected_destination
+          |
+          v
+same LangGraph agent + Python hard constraints
+          |
+          v
+typed CaseResult
+```
+
+The experiment evaluates the exact same ten cases twice:
+
+- `planner_v1` is the old fixed-order baseline (`SequentialPlanner`).
+- `planner_v2` ranks remaining controlled cities by simple, known preference
+  tags such as `lake` and `old town`.
+
+Both are deterministic Python policies.  This is intentional: it lets the
+evaluation teach fair comparison without a paid, non-deterministic model call.
+The graph still rejects a city if temperature, duration, transfers, or budget
+fails.  The experiment changes only which valid candidate is investigated
+first.
+
+The runner measures recommendation correctness, hard-constraint violations,
+average destinations investigated, graph steps, LLM calls, and tool calls.  A
+constraint violation means the agent recommended a candidate whose Python
+`accepted` value was false.  It is the most important metric because an agent
+that recommends an unsafe trip is not acceptable even when its prose or
+preference match sounds good.
+
+The current deterministic run is:
+
+```text
+Metric                     planner_v1   planner_v2
+Correct destination               60%         100%
+Constraint violations              0%           0%
+Avg cities tried                  1.5          1.5
+Avg graph steps                   6.5          6.5
+Avg LLM calls                     0.0          0.0
+Avg tool calls                    3.0          3.0
+```
+
+The zero LLM-call metric is correct: neither evaluation planner calls a model.
+If a later experiment compares prompts or LLM models, that metric will reveal
+the quality/cost trade-off instead of hiding it.  The current report is printed
+by `scripts/demo_phase_8.py`, while `tests/test_evals.py` makes the comparison
+repeatable in CI.
+
+### Langfuse and evals
+
+```text
+production/demo trace in Langfuse
+        ↓
+notice a bad selection or loop
+        ↓
+make its API observations a mocked EvalCase
+        ↓
+run old and changed planners on every case
+        ↓
+compare safety, quality, and cost metrics
+```
+
+Langfuse helps discover behavior worth testing.  The eval suite protects the
+fix later, without requiring Langfuse credentials or a live model in every
+test run.
+
+### Interview explanation
+
+“I evaluate the agent with a fixed dataset and mock providers so every run sees
+the same observations.  The graph and hard constraints are unchanged between
+versions; only the destination-selection policy differs.  That makes the
+comparison fair.  My primary safety metric is constraint-violation rate: a
+recommendation must never bypass deterministic Python checks.  Traces reveal
+real failures, which I convert into regression cases; then I compare versions
+on the full suite before claiming that a planner change is better.”
+
 Never refactor working educational code into something more abstract unless you first explain why the refactor improves understanding.

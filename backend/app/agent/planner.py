@@ -8,7 +8,10 @@ Constraint evaluation stays in ordinary Python.
 
 from __future__ import annotations
 
+from contextvars import ContextVar
+from dataclasses import dataclass
 import json
+import os
 from collections.abc import Sequence
 from typing import Protocol
 
@@ -17,6 +20,17 @@ from openai import AsyncOpenAI
 from app.models.planner import PlannerDecision, TripRecommendation
 from app.models.trip import CandidateTrip, TripRequest
 from app.retry import REQUEST_TIMEOUT_SECONDS, retry_async
+
+DEFAULT_OPENAI_MODEL = "gpt-5.6-luna"
+
+
+@dataclass(frozen=True)
+class LLMUsage:
+    """Provider-reported token counts for one OpenAI Chat Completions call."""
+
+    input_tokens: int
+    output_tokens: int
+    total_tokens: int
 
 DESTINATION_CHOICE_SYSTEM = """You choose the next Swiss day-trip destination to investigate.
 
@@ -119,6 +133,8 @@ class DestinationPlanner(Protocol):
 class SequentialPlanner:
     """Phase 3 policy: investigate the next remaining city in list order."""
 
+    model_name: str | None = None
+
     async def choose_destination(
         self,
         request: TripRequest,
@@ -151,6 +167,8 @@ class SequentialPlanner:
 
 class ScriptedPlanner:
     """Predetermined destination choices for tests and the Phase 3.5 walkthrough."""
+
+    model_name: str | None = None
 
     def __init__(
         self,
@@ -200,15 +218,39 @@ class OpenAIPlanner:
     def __init__(
         self,
         client: AsyncOpenAI | None = None,
-        model: str = "gpt-4o-mini",
+        model: str | None = None,
     ) -> None:
         # The SDK's own retry is disabled so the project has one visible,
         # shared retry policy for both tool and OpenAI calls.
         self._client = client or AsyncOpenAI(
+            api_key=os.getenv("OPENAI_API_KEY"),
             max_retries=0,
             timeout=REQUEST_TIMEOUT_SECONDS,
         )
-        self._model = model
+        self._model = model or os.getenv("OPENAI_MODEL") or DEFAULT_OPENAI_MODEL
+        self._last_usage: ContextVar[LLMUsage | None] = ContextVar(
+            "openai_planner_last_usage",
+            default=None,
+        )
+
+    @property
+    def model_name(self) -> str:
+        """Expose the configured model for the Phase 6 generation record."""
+
+        return self._model
+
+    @property
+    def last_usage_details(self) -> dict[str, int] | None:
+        """Return usage from this task's latest planner generation, if supplied."""
+
+        usage = self._last_usage.get()
+        if usage is None:
+            return None
+        return {
+            "input": usage.input_tokens,
+            "output": usage.output_tokens,
+            "total": usage.total_tokens,
+        }
 
     async def choose_destination(
         self,
@@ -228,6 +270,7 @@ class OpenAIPlanner:
             ),
             timeout_seconds=REQUEST_TIMEOUT_SECONDS,
         )
+        self._store_usage(completion)
         decision = completion.choices[0].message.parsed
         if decision is None:
             raise ValueError("OpenAI returned an empty PlannerDecision")
@@ -247,7 +290,26 @@ class OpenAIPlanner:
             ),
             timeout_seconds=REQUEST_TIMEOUT_SECONDS,
         )
+        self._store_usage(completion)
         recommendation = completion.choices[0].message.parsed
         if recommendation is None:
             raise ValueError("OpenAI returned an empty TripRecommendation")
         return recommendation
+
+    def _store_usage(self, completion: object) -> None:
+        """Keep only numeric usage, never the raw provider response, in context."""
+
+        usage = getattr(completion, "usage", None)
+        prompt_tokens = getattr(usage, "prompt_tokens", None)
+        completion_tokens = getattr(usage, "completion_tokens", None)
+        total_tokens = getattr(usage, "total_tokens", None)
+        if all(isinstance(value, int) for value in (prompt_tokens, completion_tokens, total_tokens)):
+            self._last_usage.set(
+                LLMUsage(
+                    input_tokens=prompt_tokens,
+                    output_tokens=completion_tokens,
+                    total_tokens=total_tokens,
+                )
+            )
+            return
+        self._last_usage.set(None)

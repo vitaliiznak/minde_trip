@@ -1,5 +1,6 @@
 """Typed data exchanged by the trip-planning application."""
 
+from app.models.execution import ExecutionEvent, ExecutionTrace
 from app.models.planner import PlannerDecision, TripRecommendation
 from app.models.trip import (
     CandidateTrip,
@@ -11,6 +12,8 @@ from app.models.trip import (
 
 __all__ = [
     "CandidateTrip",
+    "ExecutionEvent",
+    "ExecutionTrace",
     "PlannerDecision",
     "TransportOption",
     "TripPlanResult",
