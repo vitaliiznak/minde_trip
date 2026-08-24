@@ -2,7 +2,7 @@ from datetime import date, datetime
 
 import pytest
 
-from app.agent.graph import LangGraphTripAgent
+from app.agent.graph import MAX_DESTINATIONS, MAX_GRAPH_STEPS, LangGraphTripAgent
 from app.models.trip import TransportOption, TripRequest, WeatherResult
 
 
@@ -52,7 +52,7 @@ async def test_graph_loops_from_rejected_lucerne_to_accepted_lugano() -> None:
 
     result = await agent.plan(TripRequest(date=date(2026, 8, 29)))
 
-    assert result.status == "recommended"
+    assert result.status == "awaiting_approval"
     assert [candidate.destination for candidate in result.candidates] == ["Lucerne", "Lugano"]
     assert result.candidates[0].accepted is False
     assert result.recommended_candidate is not None
@@ -77,7 +77,7 @@ async def test_graph_ends_with_no_match_when_every_destination_is_rejected() -> 
 
 
 @pytest.mark.asyncio
-async def test_graph_can_reject_the_entire_eight_city_controlled_list() -> None:
+async def test_graph_stops_after_the_maximum_number_of_destinations() -> None:
     destinations = (
         "Lucerne",
         "Bern",
@@ -99,4 +99,7 @@ async def test_graph_can_reject_the_entire_eight_city_controlled_list() -> None:
     result = await agent.plan(TripRequest(date=date(2026, 8, 29)))
 
     assert result.status == "no_match"
-    assert [candidate.destination for candidate in result.candidates] == list(destinations)
+    assert [candidate.destination for candidate in result.candidates] == list(
+        destinations[:MAX_DESTINATIONS]
+    )
+    assert MAX_GRAPH_STEPS == 20

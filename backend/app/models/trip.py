@@ -10,6 +10,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
+from app.models.planner import TripRecommendation
+
 
 class TripRequest(BaseModel):
     """The objective limits a user gives the trip planner.
@@ -107,11 +109,14 @@ class CandidateTrip(BaseModel):
     estimated_transport_cost_chf: Decimal
     constraint_results: dict[str, bool]
     accepted: bool
+    user_approved: bool | None = None
 
 
 class TripPlanResult(BaseModel):
-    """The observable outcome of one complete Phase 2 planning run."""
+    """The observable outcome of one complete planning run."""
 
-    status: Literal["recommended", "no_match"]
+    status: Literal["recommended", "awaiting_approval", "completed", "no_match"]
     candidates: list[CandidateTrip]
     recommended_candidate: CandidateTrip | None
+    recommendation: TripRecommendation | None = None
+    thread_id: str | None = None

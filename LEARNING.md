@@ -180,4 +180,145 @@ orchestrator: the APIs and hard-constraint logic remain ordinary asynchronous
 Python, while the graph gives me observable state transitions and a clean path
 to persistence and human approval.”
 
+## Phase 3.5 — where the LLM actually participates
+
+Phase 3 still had no LLM.  `choose_destination` was `next()` over a fixed list.
+Phase 3.5 replaces only that policy.  The graph, tools, and constraint function
+stay the same.
+
+There are two OpenAI calls, both with Pydantic structured output:
+
+1. `choose_destination` → `PlannerDecision`  
+   Subjective: which remaining controlled city is worth investigating next,
+   given preferences and previous failures.
+2. `recommend` → `TripRecommendation`  
+   Subjective: user-facing prose for a candidate Python has already accepted.
+
+There is no LLM for request construction, weather, transport, or hard
+constraints.  `TripRequest` is built in Python and validated by Pydantic.  The
+demo's example sentence maps onto model defaults (`Zurich`, `CHF 150`,
+`180` minutes, `20°C`, `2` transfers) plus `preferences=["lake", "old town"]`.
+
+```text
+START → initialize → choose_destination (LLM #1)
+                         → gather_data (APIs)
+                         → check_constraints (Python)
+                              |
+              +---------------+----------------+
+              | accepted                       | rejected
+              v                                v
+        recommend (LLM final)     remaining cities?
+              → END                    /          \
+                                     yes          no
+                                      v            v
+                              choose_destination   no_match → END
+                                  (LLM #2)
+```
+
+The second planner call is necessary only when the first candidate fails a
+hard constraint and another city remains.  The recommendation call is useful
+for preference-fit prose and unnecessary for routing: `route_after_constraints`
+already decided `recommend` from `accepted=True`.
+
+Lucerne is not chosen again because remaining destinations are computed in
+Python, those are the only cities put in the prompt, and the node rejects any
+`PlannerDecision` whose destination is not in that remaining list.
+
+`SequentialPlanner` remains the default, so Phase 3 tests stay deterministic
+without an API key.  `OpenAIPlanner` is the real integration.
+
+### Interview explanation
+
+“The LLM does the subjective work: which remaining city to try next, and how
+to describe an accepted trip.  Structured output gives me a typed
+`PlannerDecision` instead of free text.  I still do not let the model judge
+travel time, temperature, transfers, or budget.  Those are comparisons on
+API results.  After Lucerne fails temperature, the next prompt only contains
+the remaining cities, and Python refuses a repeat.  That is the agent loop:
+the model proposes an investigation, tools observe, Python evaluates, the
+graph routes.”
+
+## Phase 4 — retries, timeouts, and bounded planning
+
+### What we built
+
+`retry_async` is one reusable policy for external technical calls.  Each call
+has a 15-second timeout and, after a transient failure, retries at most three
+times with 0.5, 1.0, and 2.0-second backoff.  It handles network and timeout
+errors, HTTP 429, HTTP 500–599, and the equivalent temporary OpenAI SDK
+errors.  The injected OpenAI client disables its own default retry so this is
+the one visible policy.
+
+Both independent tool calls in `gather_data` use this wrapper, and so do the
+two OpenAI planner calls.  The calls remain concurrent; each branch manages
+its own temporary failures.
+
+```text
+weather request → timeout → wait 0.5s → retry → success
+
+Lucerne weather is 15°C → candidate rejected → investigate another city
+```
+
+The first flow is a retry.  The second is an agent-loop iteration.
+
+The graph now has two explicit bounds:
+
+- `MAX_DESTINATIONS = 5`: after five investigated destinations, a rejected
+  fifth candidate routes to `no_match` rather than a sixth investigation.
+- `MAX_GRAPH_STEPS = 20`: the LangGraph invocation has a hard execution
+  ceiling.  The current maximum path has 17 named-node executions, so it ends
+  normally within that ceiling.
+
+`TripState.graph_steps` records the current named-node count for safe
+inspection.  Limits and retries remain Python/graph policy, never LLM output.
+
+### Interview explanation
+
+“I separate a technical retry from an agent decision.  A timeout, connection
+failure, 429, or 5xx may be retried with bounded exponential backoff.  A valid
+but unsuitable destination must not be retried; it advances the graph to a
+different candidate.  I also bound both candidate exploration and graph
+execution so a bad planner, an expanded destination list, or a future routing
+mistake cannot create an unbounded run.”
+
+## Phase 5 — checkpoints and human approval
+
+### What we built
+
+The graph now compiles with `InMemorySaver`, and every run receives a
+`thread_id`.  A candidate that passes Python's hard constraints reaches the
+`recommend` node, then enters `human_review` and calls LangGraph's
+`interrupt(...)` function.  The graph pauses with `status="awaiting_approval"`
+and its state is saved under that thread ID.
+
+```text
+recommend → human_review → interrupt()
+                             |
+                        checkpoint saved
+                             |
+                        wait for user
+                             |
+            Command(resume="accept" | "find_another")
+```
+
+Resuming with `accept` records `user_approved=True`, routes to `complete`, and
+ends with `status="completed"`.  Resuming with `find_another` records
+`user_approved=False` on the otherwise valid candidate, then returns through
+the graph loop to choose another destination.  Hard acceptance and user
+approval are intentionally different facts.
+
+`interrupt()` restarts the interrupted node when it resumes.  Therefore the
+code before the interrupt constructs only a response payload; it makes no
+external API calls or other side effects that could be duplicated.
+
+### Interview explanation
+
+“I use a LangGraph checkpointer and a stable thread ID to turn a graph run into
+a resumable workflow.  The graph pauses after producing a valid recommendation
+and exposes only a safe approval payload.  `Command(resume=...)` continues the
+same checkpointed thread.  Accepting completes the run; rejecting by the user
+marks that candidate separately from hard-constraint acceptance and loops to a
+new destination.  I keep the interrupt node side-effect free before the pause
+because LangGraph re-executes it on resume.”
+
 Never refactor working educational code into something more abstract unless you first explain why the refactor improves understanding.

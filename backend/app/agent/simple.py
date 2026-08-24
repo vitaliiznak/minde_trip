@@ -3,9 +3,9 @@
 Phase 2 intentionally has no LangGraph and no LLM call.  A fixed controlled
 destination order makes the loop reproducible while we learn its essential
 behaviour: observe a candidate, apply constraints, then decide whether to try
-another candidate.  Phase 3 will preserve this logic while making the states
-and transitions explicit in LangGraph.  An LLM can later replace only the
-destination-selection policy, never the constraint checks below.
+another candidate.  Phase 3 preserves this logic in LangGraph.  Phase 3.5
+replaces only the destination-selection policy with an LLM planner, never
+the constraint checks below.
 """
 
 import asyncio

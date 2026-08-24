@@ -1,4 +1,5 @@
 # Python environments and generated files
+.env
 backend/.venv/
 __pycache__/
 *.py[cod]

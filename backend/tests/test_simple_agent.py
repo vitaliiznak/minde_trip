@@ -3,8 +3,8 @@ from decimal import Decimal
 
 import pytest
 
-from app.agent.simple import SimpleTripAgent, estimate_transport_cost
-from app.models.trip import TransportOption, TripRequest, WeatherResult
+from app.agent.simple import SimpleTripAgent, estimate_transport_cost, evaluate_constraints
+from app.models.trip import CandidateTrip, TransportOption, TripRequest, WeatherResult
 
 
 class FakeWeatherClient:
@@ -80,3 +80,84 @@ async def test_agent_returns_no_match_after_all_destinations_fail() -> None:
 
 def test_synthetic_transport_cost_is_explicit_and_repeatable() -> None:
     assert estimate_transport_cost(125) == Decimal("52.08")
+
+
+def test_evaluate_constraints_accepts_a_candidate_inside_every_limit() -> None:
+    results = evaluate_constraints(
+        TripRequest(date=date(2026, 8, 29)),
+        _constraint_candidate(duration_minutes=125, max_temperature_c=24.0, transfers=1),
+    )
+
+    assert results == {
+        "travel_time": True,
+        "temperature": True,
+        "transfers": True,
+        "budget": True,
+    }
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "max_travel_minutes", "expected_failures"),
+    [
+        ({"duration_minutes": 181}, 180, {"travel_time"}),
+        ({"max_temperature_c": 15.0}, 180, {"temperature"}),
+        ({"transfers": 3}, 180, {"transfers"}),
+        ({"duration_minutes": 400}, 500, {"budget"}),
+    ],
+)
+def test_evaluate_constraints_fails_each_hard_limit(
+    kwargs: dict,
+    max_travel_minutes: int,
+    expected_failures: set[str],
+) -> None:
+    request = TripRequest(date=date(2026, 8, 29), max_travel_minutes=max_travel_minutes)
+    results = evaluate_constraints(request, _constraint_candidate(**kwargs))
+
+    assert {name for name, passed in results.items() if not passed} == expected_failures
+
+
+def test_evaluate_constraints_skips_optional_limits_when_unset() -> None:
+    request = TripRequest(
+        date=date(2026, 8, 29),
+        min_temperature_c=None,
+        max_transfers=None,
+    )
+    results = evaluate_constraints(
+        request,
+        _constraint_candidate(max_temperature_c=5.0, transfers=8),
+    )
+
+    assert results["temperature"] is True
+    assert results["transfers"] is True
+
+
+def _constraint_candidate(
+    *,
+    duration_minutes: int = 60,
+    max_temperature_c: float = 24.0,
+    transfers: int = 0,
+) -> CandidateTrip:
+    return CandidateTrip(
+        destination="Lucerne",
+        weather=WeatherResult(
+            location="Lucerne",
+            date=date(2026, 8, 29),
+            max_temperature_c=max_temperature_c,
+            min_temperature_c=10.0,
+            precipitation_mm=0.0,
+            precipitation_probability=0.0,
+            summary="clear sky",
+        ),
+        transport=TransportOption(
+            origin="Zurich",
+            destination="Lucerne",
+            departure=datetime(2026, 8, 29, 9, 0),
+            arrival=datetime(2026, 8, 29, 11, 5),
+            duration_minutes=duration_minutes,
+            transfers=transfers,
+            products=["IC"],
+        ),
+        estimated_transport_cost_chf=estimate_transport_cost(duration_minutes),
+        constraint_results={},
+        accepted=False,
+    )
